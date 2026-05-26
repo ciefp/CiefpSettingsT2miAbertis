@@ -18,7 +18,7 @@ from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 from Plugins.Plugin import PluginDescriptor
 
 
-PLUGIN_VERSION = "2.5"
+PLUGIN_VERSION = "2.6"
 PLUGIN_NAME = "CiefpSettingsT2miAbertis"
 ICON_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/icon.png"
 
@@ -130,6 +130,18 @@ class CiefpSettingsT2miAbertis(Screen):
         elapsed = time.time() - start_time
         return "<1s" if elapsed < 1.0 else "%ds" % int(elapsed)
 
+    def _get_architecture(self):
+        """Detect system architecture for binary selection"""
+        machine = platform.machine()
+        if machine in ["aarch64", "arm64", "armv8", "armv8l"]:
+            return "arm64"
+        elif machine in ["arm", "armv7", "armv7l"]:
+            return "arm"
+        elif machine == "mips":
+            return "mips"
+        else:
+            return None
+
     # -------------------------
     # Non-blocking shell runner
     # -------------------------
@@ -193,9 +205,9 @@ class CiefpSettingsT2miAbertis(Screen):
     # INSTALL (green)
     # -----------------
     def startInstallation(self):
-        system_info = platform.machine()
-        if system_info not in ["mips", "arm", "armv7", "armv7l"]:
-            self["status"].setText("Unsupported architecture: %s" % system_info)
+        arch = self._get_architecture()
+        if arch is None:
+            self["status"].setText("Unsupported architecture: %s" % platform.machine())
             return
 
         self._install_start_time = time.time()
@@ -236,20 +248,45 @@ class CiefpSettingsT2miAbertis(Screen):
             self["info"].setText("Copying configuration files... (attempt %d/%d)" % (self._copy_attempt, self._max_copy_attempts))
             self["status"].setText("Copying files...")
 
-            for d in ["/etc/astra", "/etc/astra/scripts", "/etc/tuxbox/config", "/etc/tuxbox/config/oscam-emu"]:
+            # Create necessary directories
+            for d in ["/etc/astra", "/etc/astra/scripts", "/etc/tuxbox/config", "/etc/tuxbox/config/oscam-emu", "/usr/bin"]:
                 os.makedirs(d, exist_ok=True)
 
             data_dir = resolveFilename(SCOPE_PLUGINS, "Extensions/CiefpSettingsT2miAbertis/data/")
+            arch = self._get_architecture()
+
+            # Copy common config files from data folder
             shutil.copy2(os.path.join(data_dir, "sysctl.conf"), "/etc/sysctl.conf")
             shutil.copy2(os.path.join(data_dir, "astra.conf"), "/etc/astra/astra.conf")
 
-            system_info = platform.machine()
-            script_arch = "arm" if system_info in ["arm", "armv7", "armv7l"] else "mips" if system_info == "mips" else None
-            if not script_arch:
-                raise Exception("Unsupported architecture: %s" % system_info)
+            # Copy architecture-specific files
+            if arch == "arm64":
+                # ARM64 specific: copy binaries from data64 folder
+                self._write_log("Installing for ARM64 architecture")
+                arm64_dir = os.path.join(data_dir, "arm64")
+                
+                # Copy abertis script
+                self.safe_copy_executable(os.path.join(arm64_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
+                
+                # Copy additional binaries to /usr/bin
+                binaries = ["astra", "spammer", "t2mi_decap"]
+                for binary in binaries:
+                    src = os.path.join(arm64_dir, binary)
+                    if os.path.exists(src):
+                        self.safe_copy_executable(src, "/usr/bin/%s" % binary, mode=0o755)
+                        self._write_log("Copied %s to /usr/bin/" % binary)
+                    else:
+                        self._write_log("Warning: %s not found in arm64 folder" % binary)
+                        
+            elif arch == "arm":
+                # ARM (32-bit) specific
+                self.safe_copy_executable(os.path.join(data_dir, "arm", "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
+                
+            elif arch == "mips":
+                # MIPS specific
+                self.safe_copy_executable(os.path.join(data_dir, "mips", "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
 
-            self.safe_copy_executable(os.path.join(data_dir, script_arch, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
-
+            # Copy SoftCam.Key (common for all architectures)
             src_softcam = os.path.join(data_dir, "SoftCam.Key")
             shutil.copy2(src_softcam, "/etc/tuxbox/config/softcam.key")
             shutil.copy2(src_softcam, "/etc/tuxbox/config/oscam-emu/softcam.key")
@@ -283,23 +320,25 @@ class CiefpSettingsT2miAbertis(Screen):
         attempt_info = "SUCCESS on first attempt" if self._copy_attempt == 1 else "SUCCESS after retry (attempt %d)" % self._copy_attempt
         astra_info = "astra-sm preinstalled" if self._astra_preinstalled else "astra-sm installed now"
         image_ver = self._get_image_version()
+        arch = self._get_architecture()
 
-        self._write_log("%s | Time: %s | %s | Image: %s" % (attempt_info, time_string, astra_info, image_ver))
+        self._write_log("%s | Time: %s | %s | Architecture: %s | Image: %s" % (attempt_info, time_string, astra_info, arch, image_ver))
 
         self["status"].setText("Install done in %s. Press BLUE for Motor Settings." % time_string)
         self["info"].setText(
             "Installation successful!\n\n"
             "%s\n"
             "Time: %s\n"
-            "%s\n\n"
+            "%s\n"
+            "Architecture: %s\n\n"
             "Next step:\n"
             "- Press BLUE (Motor Settings)\n\n"
-            "Image: %s" % (attempt_info, time_string, astra_info, image_ver)
+            "Image: %s" % (attempt_info, time_string, astra_info, arch, image_ver)
         )
 
         self.session.open(
             MessageBox,
-            "Files copied and Astra-SM restarted.\n\n%s\nTime: %s\n\nPress BLUE for Motor Settings." % (attempt_info, time_string),
+            "Files copied and Astra-SM restarted.\n\n%s\nTime: %s\nArchitecture: %s\n\nPress BLUE for Motor Settings." % (attempt_info, time_string, arch),
             MessageBox.TYPE_INFO
         )
 
