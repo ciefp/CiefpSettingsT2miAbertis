@@ -249,7 +249,7 @@ class CiefpSettingsT2miAbertis(Screen):
             self["status"].setText("Copying files...")
 
             # Create necessary directories
-            for d in ["/etc/astra", "/etc/astra/scripts", "/etc/tuxbox/config", "/etc/tuxbox/config/oscam-emu", "/usr/bin"]:
+            for d in ["/etc/astra", "/etc/astra/scripts", "/etc/tuxbox/config", "/etc/tuxbox/config/oscam-emu", "/usr/bin", "/etc/init.d"]:
                 os.makedirs(d, exist_ok=True)
 
             data_dir = resolveFilename(SCOPE_PLUGINS, "Extensions/CiefpSettingsT2miAbertis/data/")
@@ -261,12 +261,19 @@ class CiefpSettingsT2miAbertis(Screen):
 
             # Copy architecture-specific files
             if arch == "arm64":
-                # ARM64 specific: copy binaries from data64 folder
+                # ARM64 specific: copy binaries from arm64 folder
                 self._write_log("Installing for ARM64 architecture")
                 arm64_dir = os.path.join(data_dir, "arm64")
                 
                 # Copy abertis script
                 self.safe_copy_executable(os.path.join(arm64_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
+                
+                # Copy astra-sm init script to /etc/init.d/
+                if os.path.exists(os.path.join(arm64_dir, "astra-sm")):
+                    self.safe_copy_executable(os.path.join(arm64_dir, "astra-sm"), "/etc/init.d/astra-sm", mode=0o755)
+                    self._write_log("Copied astra-sm init script to /etc/init.d/")
+                else:
+                    self._write_log("Warning: astra-sm not found in arm64 folder")
                 
                 # Copy additional binaries to /usr/bin
                 binaries = ["astra", "spammer", "t2mi_decap"]
@@ -280,11 +287,21 @@ class CiefpSettingsT2miAbertis(Screen):
                         
             elif arch == "arm":
                 # ARM (32-bit) specific
-                self.safe_copy_executable(os.path.join(data_dir, "arm", "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
+                arm_dir = os.path.join(data_dir, "arm")
+                self.safe_copy_executable(os.path.join(arm_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
                 
+                # Copy astra-sm init script if exists in arm folder
+                if os.path.exists(os.path.join(arm_dir, "astra-sm")):
+                    self.safe_copy_executable(os.path.join(arm_dir, "astra-sm"), "/etc/init.d/astra-sm", mode=0o755)
+                    
             elif arch == "mips":
                 # MIPS specific
-                self.safe_copy_executable(os.path.join(data_dir, "mips", "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
+                mips_dir = os.path.join(data_dir, "mips")
+                self.safe_copy_executable(os.path.join(mips_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
+                
+                # Copy astra-sm init script if exists in mips folder
+                if os.path.exists(os.path.join(mips_dir, "astra-sm")):
+                    self.safe_copy_executable(os.path.join(mips_dir, "astra-sm"), "/etc/init.d/astra-sm", mode=0o755)
 
             # Copy SoftCam.Key (common for all architectures)
             src_softcam = os.path.join(data_dir, "SoftCam.Key")
