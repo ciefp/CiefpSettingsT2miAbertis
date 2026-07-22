@@ -18,7 +18,7 @@ from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 from Plugins.Plugin import PluginDescriptor
 
 
-PLUGIN_VERSION = "2.7"
+PLUGIN_VERSION = "2.8"
 PLUGIN_NAME = "CiefpSettingsT2miAbertis"
 ICON_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/icon.png"
 
@@ -31,16 +31,44 @@ LOG_FILE = "/var/log/ciefp_installer.log"
 
 class CiefpSettingsT2miAbertis(Screen):
     skin = """
-    <screen name="CiefpSettingsT2miAbertis" position="center,center" size="1600,800" title="CiefpSettings T2mi Abertis Installer (v{version})">
+    <screen name="CiefpSettingsT2miAbertis" position="center,center" size="1920,1080"  backgroundColor="#011a2e" >
+    
+        <!-- NASLOV SA ZELENOM POZADINOM -->
+        <widget name="plugin_title" position="0,20" size="1920,60" font="Bold;42" 
+            halign="center" valign="center" backgroundColor="#012e01" foregroundColor="#FFFFFF" 
+            transparent="0" zPosition="2" title="CiefpSettings T2mi Abertis Installer (v{version})" />
         <widget name="info" position="10,10" size="780,650" font="Regular;24" valign="center" halign="left" />
-        <ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/background.png" position="790,10" size="800,650" alphatest="on" />
+        <ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/background.png" position="790,100" size="800,650" alphatest="on" />
 
-        <widget name="status" position="10,670" size="1580,50" font="Bold;24" valign="center" halign="center" backgroundColor="#cccccc" foregroundColor="#000000" />
+        <!-- STATUS -->
+        <widget name="status" position="20,540" size="1880,290" font="Bold;28" 
+            valign="center" halign="center" foregroundColor="#d5fa02" transparent="1" zPosition="2" />
 
-        <widget name="key_red" position="10,730" size="370,60" font="Bold;26" halign="center" backgroundColor="#9F1313" foregroundColor="#000000" />
-        <widget name="key_green" position="410,730" size="370,60" font="Bold;26" halign="center" backgroundColor="#1F771F" foregroundColor="#000000" />
-        <widget name="key_yellow" position="810,730" size="370,60" font="Bold;26" halign="center" backgroundColor="#D6A200" foregroundColor="#000000" />
-        <widget name="key_blue" position="1210,730" size="380,60" font="Bold;26" halign="center" backgroundColor="#1E5AA8" foregroundColor="#000000" />
+        <!-- SEPARATORI -->
+        <widget name="separator1" position="0,90" size="1920,3" backgroundColor="#d5fa02" zPosition="1" />
+        <widget name="separator2" position="0,710" size="1920,3" backgroundColor="#d5fa02" zPosition="1" />
+        <widget name="separator3" position="0,850" size="1920,3" backgroundColor="#d5fa02" zPosition="1" />
+
+        <!-- BUTTONI -->
+        <widget name="key_red" position="20,870" size="455,60" font="Bold;28"
+            halign="center" valign="center" foregroundColor="#FFFFFF" backgroundColor="#a00000" zPosition="2" />
+        <ePixmap pixmap="skin_default/buttons/red.png" position="20,870" size="455,60" alphatest="blend" zPosition="1" />
+
+        <widget name="key_green" position="490,870" size="455,60" font="Bold;28"
+            halign="center" valign="center" foregroundColor="#FFFFFF" backgroundColor="#00a000" zPosition="2" />
+        <ePixmap pixmap="skin_default/buttons/green.png" position="490,870" size="455,60" alphatest="blend" zPosition="1" />
+
+        <widget name="key_yellow" position="960,870" size="455,60" font="Bold;28"
+            halign="center" valign="center" foregroundColor="#FFFFFF" backgroundColor="#a09d00" zPosition="2" />
+        <ePixmap pixmap="skin_default/buttons/yellow.png" position="960,870" size="455,60" alphatest="blend" zPosition="1" />
+
+        <widget name="key_blue" position="1430,870" size="470,60" font="Bold;26"
+            halign="center" valign="center" foregroundColor="#FFFFFF" backgroundColor="#0000a0" zPosition="2" />
+        <ePixmap pixmap="skin_default/buttons/blue.png" position="1430,870" size="470,60" alphatest="blend" zPosition="1" />
+
+        <!-- STATUSNA TRAKA -->
+        <widget name="statusbar" position="0,950" size="1920,50" font="Regular;24" 
+            halign="center" valign="center" backgroundColor="#012e01" foregroundColor="#888888" zPosition="2" />
     </screen>
     """.format(version=PLUGIN_VERSION)
 
