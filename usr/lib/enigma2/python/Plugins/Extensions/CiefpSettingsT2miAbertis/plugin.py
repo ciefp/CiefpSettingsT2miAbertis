@@ -11,6 +11,7 @@ from enigma import eConsoleAppContainer, eDVBDB, eTimer
 
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
+from Components.Pixmap import Pixmap
 from Components.ActionMap import ActionMap
 from Components.Label import Label
 from Components.Button import Button
@@ -18,7 +19,7 @@ from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 from Plugins.Plugin import PluginDescriptor
 
 
-PLUGIN_VERSION = "2.8"
+PLUGIN_VERSION = "2.9"
 PLUGIN_NAME = "CiefpSettingsT2miAbertis"
 ICON_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/icon.png"
 
@@ -37,16 +38,17 @@ class CiefpSettingsT2miAbertis(Screen):
         <widget name="plugin_title" position="0,20" size="1920,60" font="Bold;42" 
             halign="center" valign="center" backgroundColor="#012e01" foregroundColor="#FFFFFF" 
             transparent="0" zPosition="2" title="CiefpSettings T2mi Abertis Installer (v{version})" />
-        <widget name="info" position="10,10" size="780,650" font="Regular;24" valign="center" halign="left" />
-        <ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/background.png" position="790,100" size="800,650" alphatest="on" />
+            
+        <widget name="info" position="50,100" size="780,650" font="Regular;24" valign="center" halign="left" backgroundColor="#011a2e" />
+        <ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/t2miabertis.png" position="900,100" size="1000,650" alphatest="on" />
 
         <!-- STATUS -->
-        <widget name="status" position="20,540" size="1880,290" font="Bold;28" 
+        <widget name="status" position="20,670" size="1880,290" font="Bold;28" 
             valign="center" halign="center" foregroundColor="#d5fa02" transparent="1" zPosition="2" />
 
         <!-- SEPARATORI -->
         <widget name="separator1" position="0,90" size="1920,3" backgroundColor="#d5fa02" zPosition="1" />
-        <widget name="separator2" position="0,710" size="1920,3" backgroundColor="#d5fa02" zPosition="1" />
+        <widget name="separator2" position="0,770" size="1920,3" backgroundColor="#d5fa02" zPosition="1" />
         <widget name="separator3" position="0,850" size="1920,3" backgroundColor="#d5fa02" zPosition="1" />
 
         <!-- BUTTONI -->
@@ -68,7 +70,7 @@ class CiefpSettingsT2miAbertis(Screen):
 
         <!-- STATUSNA TRAKA -->
         <widget name="statusbar" position="0,950" size="1920,50" font="Regular;24" 
-            halign="center" valign="center" backgroundColor="#012e01" foregroundColor="#888888" zPosition="2" />
+            halign="center" valign="center" backgroundColor="#012e01" foregroundColor="#d5fa02" zPosition="2" />
     </screen>
     """.format(version=PLUGIN_VERSION)
 
@@ -97,12 +99,21 @@ class CiefpSettingsT2miAbertis(Screen):
         self.showPrompt()
 
     def setupUI(self):
+        self["plugin_title"] = Label("..:: CiefpSettings T2mi Abertis Installer ::..")
         self["info"] = Label("Initializing plugin...")
         self["status"] = Label("")
+        self["statusbar"] = Label(f"v{PLUGIN_VERSION} | Press GREEN to install | BLUE for Motor Settings")
+        self["background"] = Pixmap()
+
         self["key_red"] = Button("Exit")
         self["key_green"] = Button("Install")
         self["key_yellow"] = Button("Update")
         self["key_blue"] = Button("Motor Settings\n(ciefp-E2-75E-34W)")
+
+        # Separatori
+        self["separator1"] = Label()
+        self["separator2"] = Label()
+        self["separator3"] = Label()
 
         self["actions"] = ActionMap(["ColorActions", "SetupActions"], {
             "red": self.exitPlugin,
