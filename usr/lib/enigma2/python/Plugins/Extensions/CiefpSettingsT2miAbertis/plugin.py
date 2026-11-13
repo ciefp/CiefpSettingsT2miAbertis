@@ -19,7 +19,7 @@ from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 from Plugins.Plugin import PluginDescriptor
 
 
-PLUGIN_VERSION = "3.0"
+PLUGIN_VERSION = "3.1"
 PLUGIN_NAME = "CiefpSettingsT2miAbertis"
 ICON_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/icon.png"
 
@@ -126,8 +126,9 @@ class CiefpSettingsT2miAbertis(Screen):
     def showPrompt(self):
         self["info"].setText(
             "GREEN (Install):\n"
-            "- Check if Astra-SM is already installed\n"
-            "- Stop Astra-SM, copy config/scripts, start Astra-SM\n"
+            "- ARM64: uses bundled files (no opkg feed)\n"
+            "- ARM/MIPS: checks/installs astra-sm via opkg\n"
+            "- Stops Astra-SM, copies config/scripts, starts it\n"
             "- Auto retry on clean install (30s)\n\n"
             "BLUE (Motor Settings):\n"
             "- Download latest 'ciefp-E2-75E-34W' ZIP from GitHub\n"
@@ -171,15 +172,16 @@ class CiefpSettingsT2miAbertis(Screen):
 
     def _get_architecture(self):
         """Detect system architecture for binary selection"""
-        machine = platform.machine()
-        if machine in ["aarch64", "arm64", "armv8", "armv8l"]:
+        machine = platform.machine().lower()
+        if machine in ["aarch64", "arm64"]:
             return "arm64"
-        elif machine in ["arm", "armv7", "armv7l"]:
+        elif machine in ["arm", "armv6l", "armv7", "armv7l", "armv8l"]:
             return "arm"
-        elif machine == "mips":
+        elif machine in ["mips", "mips64"]:
             return "mips"
         else:
             return None
+
 
     # -------------------------
     # Non-blocking shell runner
@@ -224,11 +226,18 @@ class CiefpSettingsT2miAbertis(Screen):
     def _stop_astra_cmd(self):
         return (
             "if [ -x /etc/init.d/astra-sm ]; then /etc/init.d/astra-sm stop >/dev/null 2>&1; fi; "
+            "systemctl stop astra-sm >/dev/null 2>&1; "
+            "killall -9 astra >/dev/null 2>&1; "
             "killall -9 astra-sm >/dev/null 2>&1; "
+            "sleep 1; "
         )
 
     def _start_astra_cmd(self):
-        return "if [ -x /etc/init.d/astra-sm ]; then /etc/init.d/astra-sm start >/dev/null 2>&1; fi;"
+        return (
+            "sysctl -p /etc/sysctl.conf >/dev/null 2>&1; "
+            "systemctl start astra-sm >/dev/null 2>&1 || "
+            "if [ -x /etc/init.d/astra-sm ]; then /etc/init.d/astra-sm start >/dev/null 2>&1; fi; "
+        )
 
     # -----------------
     # UPDATE (yellow)
@@ -251,8 +260,17 @@ class CiefpSettingsT2miAbertis(Screen):
 
         self._install_start_time = time.time()
         self._copy_attempt = 0
-        self._astra_preinstalled = None
 
+        # ARM64: use bundled files only, skip opkg entirely
+        if arch == "arm64":
+            self._astra_preinstalled = os.path.exists("/usr/bin/astra")
+            self["info"].setText("Using bundled AArch64 Astra-SM files (no opkg feed required)...")
+            self._write_log("ARM64: using bundled files, skipping opkg astra-sm")
+            self._astraInstalledStopForCopy(0)
+            return
+
+        # ARM / MIPS (OE 2.0): keep original opkg logic
+        self._astra_preinstalled = None
         self["info"].setText("Checking if Astra-SM is already installed...")
         self.runCommandAsync(
             "opkg list-installed 2>/dev/null | grep -qi '^astra-sm '",
@@ -300,30 +318,37 @@ class CiefpSettingsT2miAbertis(Screen):
 
             # Copy architecture-specific files
             if arch == "arm64":
-                # ARM64 specific: copy binaries from arm64 folder
-                self._write_log("Installing for ARM64 architecture")
+                self._write_log("Installing for ARM64 architecture (bundled files)")
                 arm64_dir = os.path.join(data_dir, "arm64")
-                
-                # Copy abertis script
+
+                # abertis script
                 self.safe_copy_executable(os.path.join(arm64_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
-                
-                # Copy astra-sm init script to /etc/init.d/
-                if os.path.exists(os.path.join(arm64_dir, "astra-sm")):
-                    self.safe_copy_executable(os.path.join(arm64_dir, "astra-sm"), "/etc/init.d/astra-sm", mode=0o755)
+
+                # astra-sm init script -> /etc/init.d/
+                astra_sm_src = os.path.join(arm64_dir, "astra-sm")
+                if os.path.exists(astra_sm_src):
+                    self.safe_copy_executable(astra_sm_src, "/etc/init.d/astra-sm", mode=0o755)
                     self._write_log("Copied astra-sm init script to /etc/init.d/")
                 else:
                     self._write_log("Warning: astra-sm not found in arm64 folder")
-                
-                # Copy additional binaries to /usr/bin
-                binaries = ["astra", "spammer", "t2mi_decap"]
-                for binary in binaries:
+
+                # main binary + decap (required)
+                for binary in ["astra", "t2mi_decap"]:
                     src = os.path.join(arm64_dir, binary)
                     if os.path.exists(src):
                         self.safe_copy_executable(src, "/usr/bin/%s" % binary, mode=0o755)
                         self._write_log("Copied %s to /usr/bin/" % binary)
                     else:
                         self._write_log("Warning: %s not found in arm64 folder" % binary)
-                        
+
+                # spammer (optional)
+                sp = os.path.join(arm64_dir, "spammer")
+                if os.path.exists(sp):
+                    self.safe_copy_executable(sp, "/usr/bin/spammer", mode=0o755)
+                    self._write_log("Copied spammer to /usr/bin/")
+                else:
+                    self._write_log("spammer not present in arm64 folder (optional)")
+
             elif arch == "arm":
                 # ARM (32-bit) specific
                 arm_dir = os.path.join(data_dir, "arm")
@@ -369,14 +394,21 @@ class CiefpSettingsT2miAbertis(Screen):
     def _retryCopyNow(self):
         self["status"].setText("Retrying copy...")
         self.runCommandAsync(self._stop_astra_cmd(), done_cb=self._copyPluginFiles, status_text="Stopping Astra-SM (retry)...")
-
+        
     def _installFinish(self, retval):
         time_string = self._format_elapsed(self._install_start_time)
 
         attempt_info = "SUCCESS on first attempt" if self._copy_attempt == 1 else "SUCCESS after retry (attempt %d)" % self._copy_attempt
-        astra_info = "astra-sm preinstalled" if self._astra_preinstalled else "astra-sm installed now"
         image_ver = self._get_image_version()
         arch = self._get_architecture()
+
+        # Precizna poruka zavisno od arhitekture i načina instalacije
+        if arch == "arm64":
+            astra_info = "bundled AArch64 Astra-SM files copied (no opkg)"
+        elif self._astra_preinstalled:
+            astra_info = "astra-sm preinstalled (opkg check)"
+        else:
+            astra_info = "astra-sm installed via opkg"
 
         self._write_log("%s | Time: %s | %s | Architecture: %s | Image: %s" % (attempt_info, time_string, astra_info, arch, image_ver))
 
