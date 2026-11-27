@@ -11,7 +11,6 @@ from enigma import eConsoleAppContainer, eDVBDB, eTimer
 
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
-from Components.Pixmap import Pixmap
 from Components.ActionMap import ActionMap
 from Components.Label import Label
 from Components.Button import Button
@@ -19,7 +18,7 @@ from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 from Plugins.Plugin import PluginDescriptor
 
 
-PLUGIN_VERSION = "3.1"
+PLUGIN_VERSION = "3.2"
 PLUGIN_NAME = "CiefpSettingsT2miAbertis"
 ICON_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/icon.png"
 
@@ -37,7 +36,7 @@ class CiefpSettingsT2miAbertis(Screen):
         <!-- NASLOV SA ZELENOM POZADINOM -->
         <widget name="plugin_title" position="0,20" size="1920,60" font="Bold;42" 
             halign="center" valign="center" backgroundColor="#012e01" foregroundColor="#FFFFFF" 
-            transparent="0" zPosition="2" title="CiefpSettings T2mi Abertis Installer (v{version})" />
+            transparent="0" zPosition="2" />
             
         <widget name="info" position="50,100" size="780,650" font="Regular;24" valign="center" halign="left" backgroundColor="#011a2e" />
         <ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/t2miabertis.png" position="900,100" size="1000,650" alphatest="on" />
@@ -99,11 +98,10 @@ class CiefpSettingsT2miAbertis(Screen):
         self.showPrompt()
 
     def setupUI(self):
-        self["plugin_title"] = Label("..:: CiefpSettings T2mi Abertis Installer ::..")
+        self["plugin_title"] = Label("..:: CiefpSettings T2mi Abertis Installer (v%s) ::" % PLUGIN_VERSION)
         self["info"] = Label("Initializing plugin...")
         self["status"] = Label("")
         self["statusbar"] = Label(f"v{PLUGIN_VERSION} | Press GREEN to install | BLUE for Motor Settings")
-        self["background"] = Pixmap()
 
         self["key_red"] = Button("Exit")
         self["key_green"] = Button("Install")
@@ -126,7 +124,7 @@ class CiefpSettingsT2miAbertis(Screen):
     def showPrompt(self):
         self["info"].setText(
             "GREEN (Install):\n"
-            "- ARM64: uses bundled files (no opkg feed)\n"
+            "- ARM64: bundled files + libaio1 check (auto opkg)\n"
             "- ARM/MIPS: checks/installs astra-sm via opkg\n"
             "- Stops Astra-SM, copies config/scripts, starts it\n"
             "- Auto retry on clean install (30s)\n\n"
@@ -261,12 +259,16 @@ class CiefpSettingsT2miAbertis(Screen):
         self._install_start_time = time.time()
         self._copy_attempt = 0
 
-        # ARM64: use bundled files only, skip opkg entirely
+        # ARM64: bundled files + runtime dependency (libaio.so.1) check
         if arch == "arm64":
             self._astra_preinstalled = os.path.exists("/usr/bin/astra")
-            self["info"].setText("Using bundled AArch64 Astra-SM files (no opkg feed required)...")
-            self._write_log("ARM64: using bundled files, skipping opkg astra-sm")
-            self._astraInstalledStopForCopy(0)
+            self["info"].setText("Checking runtime dependency (libaio.so.1)...")
+            self._write_log("ARM64: checking libaio.so.1")
+            self.runCommandAsync(
+                self._libaio_present_cmd(),
+                done_cb=self._arm64LibaioCheckDone,
+                status_text="Checking libaio..."
+            )
             return
 
         # ARM / MIPS (OE 2.0): keep original opkg logic
@@ -298,6 +300,79 @@ class CiefpSettingsT2miAbertis(Screen):
     def _astraInstalledStopForCopy(self, retval):
         self["info"].setText("Stopping Astra-SM to copy files safely...")
         self.runCommandAsync(self._stop_astra_cmd(), done_cb=self._copyPluginFiles, status_text="Stopping Astra-SM...")
+    # -------------------------
+    # ARM64 runtime dependency (libaio.so.1)
+    # -------------------------
+    def _libaio_present_cmd(self):
+        # exit 0 ako libaio.so.1 postoji bilo gde gde ga loader traži
+        return (
+            "if ldconfig -p 2>/dev/null | grep -q 'libaio.so.1'; then exit 0; fi; "
+            "for p in /usr/lib/libaio.so.1 /lib/libaio.so.1 "
+            "/usr/lib64/libaio.so.1 /lib64/libaio.so.1 "
+            "/usr/lib/aarch64-linux-gnu/libaio.so.1; do "
+            "  if [ -e \"$p\" ]; then exit 0; fi; "
+            "done; "
+            "exit 1; "
+        )
+
+    def _install_libaio_cmd(self):
+        # Probaj libaio1 pa libaio; uspeh ako libaio.so.1 posle postoji
+        return (
+            "opkg update >/dev/null 2>&1; "
+            "for pkg in libaio1 libaio; do "
+            "  opkg install $pkg >/dev/null 2>&1; "
+            "  if ldconfig -p 2>/dev/null | grep -q 'libaio.so.1'; then exit 0; fi; "
+            "  for p in /usr/lib/libaio.so.1 /lib/libaio.so.1 "
+            "  /usr/lib64/libaio.so.1 /lib64/libaio.so.1 "
+            "  /usr/lib/aarch64-linux-gnu/libaio.so.1; do "
+            "    if [ -e \"$p\" ]; then exit 0; fi; "
+            "  done; "
+            "done; "
+            "exit 1; "
+        )
+
+    def _arm64LibaioCheckDone(self, retval):
+        if retval == 0:
+            self._write_log("ARM64: libaio.so.1 present -> using bundled files")
+            self["info"].setText("libaio.so.1 present. Using bundled AArch64 files...")
+            self._astraInstalledStopForCopy(0)
+            return
+
+        self._write_log("ARM64: libaio.so.1 missing -> opkg install libaio1")
+        self["info"].setText("Runtime dependency missing. Installing libaio1 (opkg)...")
+        self.runCommandAsync(
+            self._install_libaio_cmd(),
+            done_cb=self._arm64LibaioInstallDone,
+            status_text="Installing libaio1..."
+        )
+
+    def _arm64LibaioInstallDone(self, retval):
+        if retval == 0:
+            self._write_log("ARM64: libaio1 installed OK")
+            self["info"].setText("libaio1 installed. Copying bundled AArch64 files...")
+            self._astraInstalledStopForCopy(0)
+            return
+
+        self._write_log("ARM64: libaio1 install FAILED")
+        self["status"].setText("ERROR: libaio.so.1 missing and could not be installed.")
+        self["info"].setText(
+            "Astra-SM cannot start!\n\n"
+            "Required library libaio.so.1 is missing.\n"
+            "Automatic installation (opkg install libaio1) failed.\n\n"
+            "Please install manually via telnet/SSH:\n"
+            "  opkg update\n"
+            "  opkg install libaio1\n\n"
+            "Then press GREEN again to retry installation."
+        )
+        self.session.open(
+            MessageBox,
+            "Missing dependency: libaio.so.1\n\n"
+            "Astra-SM will NOT start without it.\n\n"
+            "Run in telnet/SSH:\n"
+            "  opkg update && opkg install libaio1\n\n"
+            "Then press GREEN to retry.",
+            MessageBox.TYPE_ERROR
+        )
 
     def _copyPluginFiles(self, retval):
         self._copy_attempt += 1
@@ -404,7 +479,7 @@ class CiefpSettingsT2miAbertis(Screen):
 
         # Precizna poruka zavisno od arhitekture i načina instalacije
         if arch == "arm64":
-            astra_info = "bundled AArch64 Astra-SM files copied (no opkg)"
+            astra_info = "bundled AArch64 Astra-SM files copied (libaio1 verified)"
         elif self._astra_preinstalled:
             astra_info = "astra-sm preinstalled (opkg check)"
         else:
