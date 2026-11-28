@@ -18,7 +18,7 @@ from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 from Plugins.Plugin import PluginDescriptor
 
 
-PLUGIN_VERSION = "3.2"
+PLUGIN_VERSION = "3.3"
 PLUGIN_NAME = "CiefpSettingsT2miAbertis"
 ICON_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/icon.png"
 
@@ -27,6 +27,8 @@ GITHUB_ZIPPED_ROOT_API = "https://api.github.com/repos/ciefp/ciefpsettings-enigm
 MOTOR_ZIP_PATTERN = re.compile(r"^ciefp-E2-75E-34W-(\d{2}\.\d{2}\.\d{4})\.zip$", re.IGNORECASE)
 
 LOG_FILE = "/var/log/ciefp_installer.log"
+MIN_FREE_KB = 10 * 1024  # 10 MB minimum free space before copy
+CMD_TIMEOUT_MS = 120000  # default 120s timeout for async commands
 
 
 class CiefpSettingsT2miAbertis(Screen):
@@ -79,6 +81,7 @@ class CiefpSettingsT2miAbertis(Screen):
 
         self._container = None
         self._on_cmd_done = None
+        self._cmd_timeout_timer = None
 
         # Install timing + state
         self._install_start_time = 0.0
@@ -86,6 +89,7 @@ class CiefpSettingsT2miAbertis(Screen):
         self._copy_attempt = 0
         self._max_copy_attempts = 2
         self._last_motor_version = None
+        self._libaio_version = None
 
         # Retry timer for copy step
         self._retry_timer = eTimer()
@@ -101,7 +105,9 @@ class CiefpSettingsT2miAbertis(Screen):
         self["plugin_title"] = Label("..:: CiefpSettings T2mi Abertis Installer (v%s) ::" % PLUGIN_VERSION)
         self["info"] = Label("Initializing plugin...")
         self["status"] = Label("")
-        self["statusbar"] = Label(f"v{PLUGIN_VERSION} | Press GREEN to install | BLUE for Motor Settings")
+        self["statusbar"] = Label(
+            "v%s | GREEN install | BLUE motor | Thanks @dniestre for ARM64 testing" % PLUGIN_VERSION
+        )
 
         self["key_red"] = Button("Exit")
         self["key_green"] = Button("Install")
@@ -127,14 +133,17 @@ class CiefpSettingsT2miAbertis(Screen):
             "- ARM64: bundled files + libaio1 check (auto opkg)\n"
             "- ARM/MIPS: checks/installs astra-sm via opkg\n"
             "- Stops Astra-SM, copies config/scripts, starts it\n"
+            "- Post-start verification (pgrep + port 9999)\n"
             "- Auto retry on clean install (30s)\n\n"
             "BLUE (Motor Settings):\n"
             "- Download latest 'ciefp-E2-75E-34W' ZIP from GitHub\n"
             "- Install to /etc/enigma2 (+ satellites.xml if present)\n"
-            "- Reload servicelist & bouquets\n\n"
+            "- Reload servicelist & bouquets (+ optional GUI restart)\n\n"
             "YELLOW (Update):\n"
             "- Update installer script\n\n"
-            "Log file: %s" % LOG_FILE
+            "Log file: %s\n\n"
+            "ARM64 tested by @dniestre (Dreambox Two / OpenATV 8.1)"
+            % LOG_FILE
         )
         self["status"].setText("Awaiting your choice.")
 
@@ -180,11 +189,17 @@ class CiefpSettingsT2miAbertis(Screen):
         else:
             return None
 
+    def _get_free_kb(self, path="/"):
+        try:
+            st = os.statvfs(path)
+            return (st.f_bavail * st.f_frsize) // 1024
+        except Exception:
+            return None
 
     # -------------------------
-    # Non-blocking shell runner
+    # Non-blocking shell runner (with timeout)
     # -------------------------
-    def runCommandAsync(self, command, done_cb=None, status_text=None):
+    def runCommandAsync(self, command, done_cb=None, status_text=None, timeout_ms=None):
         if status_text:
             self["status"].setText(status_text)
 
@@ -195,14 +210,45 @@ class CiefpSettingsT2miAbertis(Screen):
         self._on_cmd_done = done_cb
         self._container = eConsoleAppContainer()
         self._container.appClosed.append(self._commandFinished)
+
+        # Timeout timer
+        self._cmd_timeout_timer = eTimer()
+        try:
+            self._cmd_timeout_timer_conn = self._cmd_timeout_timer.timeout.connect(self._commandTimedOut)
+        except Exception:
+            self._cmd_timeout_timer.callback.append(self._commandTimedOut)
+        try:
+            self._cmd_timeout_timer.start(timeout_ms or CMD_TIMEOUT_MS, True)
+        except Exception:
+            self._cmd_timeout_timer.start(timeout_ms or CMD_TIMEOUT_MS, 1)
+
         try:
             self._container.execute(command)
         except Exception as e:
+            self._stop_cmd_timeout()
             self._container = None
             self._on_cmd_done = None
             self["status"].setText("Command start failed: %s" % str(e))
 
+    def _stop_cmd_timeout(self):
+        try:
+            if self._cmd_timeout_timer:
+                self._cmd_timeout_timer.stop()
+        except Exception:
+            pass
+        self._cmd_timeout_timer = None
+
+    def _commandTimedOut(self):
+        self._write_log("Command timed out -> killing container")
+        self["status"].setText("Command timed out. Killing process...")
+        try:
+            if self._container:
+                self._container.kill()
+        except Exception:
+            pass
+
     def _commandFinished(self, retval):
+        self._stop_cmd_timeout()
         cb = self._on_cmd_done
         self._container = None
         self._on_cmd_done = None
@@ -237,6 +283,20 @@ class CiefpSettingsT2miAbertis(Screen):
             "if [ -x /etc/init.d/astra-sm ]; then /etc/init.d/astra-sm start >/dev/null 2>&1; fi; "
         )
 
+    def _verify_astra_cmd(self):
+        # exit 0 samo ako astra proces radi I sluša na 9999
+        return (
+            "pgrep -x astra >/dev/null 2>&1 || pgrep -f '/usr/bin/astra' >/dev/null 2>&1 || exit 1; "
+            "sleep 2; "
+            "netstat -ltn 2>/dev/null | grep -q ':9999 ' && exit 0; "
+            "ss -ltn 2>/dev/null | grep -q ':9999 ' && exit 0; "
+            "exit 1; "
+        )
+
+    def _libaio_version_cmd(self):
+        # Pokušava da izvuče verziju libaio1 iz opkg; ako ne uspe, prazan string
+        return "opkg list-installed 2>/dev/null | grep '^libaio1 ' | awk '{print $3}'"
+
     # -----------------
     # UPDATE (yellow)
     # -----------------
@@ -258,6 +318,7 @@ class CiefpSettingsT2miAbertis(Screen):
 
         self._install_start_time = time.time()
         self._copy_attempt = 0
+        self._libaio_version = None
 
         # ARM64: bundled files + runtime dependency (libaio.so.1) check
         if arch == "arm64":
@@ -300,11 +361,11 @@ class CiefpSettingsT2miAbertis(Screen):
     def _astraInstalledStopForCopy(self, retval):
         self["info"].setText("Stopping Astra-SM to copy files safely...")
         self.runCommandAsync(self._stop_astra_cmd(), done_cb=self._copyPluginFiles, status_text="Stopping Astra-SM...")
+
     # -------------------------
     # ARM64 runtime dependency (libaio.so.1)
     # -------------------------
     def _libaio_present_cmd(self):
-        # exit 0 ako libaio.so.1 postoji bilo gde gde ga loader traži
         return (
             "if ldconfig -p 2>/dev/null | grep -q 'libaio.so.1'; then exit 0; fi; "
             "for p in /usr/lib/libaio.so.1 /lib/libaio.so.1 "
@@ -316,7 +377,6 @@ class CiefpSettingsT2miAbertis(Screen):
         )
 
     def _install_libaio_cmd(self):
-        # Probaj libaio1 pa libaio; uspeh ako libaio.so.1 posle postoji
         return (
             "opkg update >/dev/null 2>&1; "
             "for pkg in libaio1 libaio; do "
@@ -335,7 +395,12 @@ class CiefpSettingsT2miAbertis(Screen):
         if retval == 0:
             self._write_log("ARM64: libaio.so.1 present -> using bundled files")
             self["info"].setText("libaio.so.1 present. Using bundled AArch64 files...")
-            self._astraInstalledStopForCopy(0)
+            # zabeleži verziju paketa (opciono)
+            self.runCommandAsync(
+                self._libaio_version_cmd(),
+                done_cb=self._arm64LibaioVersionDone,
+                status_text="Reading libaio1 version..."
+            )
             return
 
         self._write_log("ARM64: libaio.so.1 missing -> opkg install libaio1")
@@ -346,10 +411,16 @@ class CiefpSettingsT2miAbertis(Screen):
             status_text="Installing libaio1..."
         )
 
+    def _arm64LibaioVersionDone(self, retval):
+        # Ne menjamo tok čak i ako ne uspemo da pročitamo verziju
+        self._libaio_version = "present" if retval == 0 else "present (version unknown)"
+        self._astraInstalledStopForCopy(0)
+
     def _arm64LibaioInstallDone(self, retval):
         if retval == 0:
             self._write_log("ARM64: libaio1 installed OK")
             self["info"].setText("libaio1 installed. Copying bundled AArch64 files...")
+            self._libaio_version = "installed via opkg"
             self._astraInstalledStopForCopy(0)
             return
 
@@ -380,6 +451,11 @@ class CiefpSettingsT2miAbertis(Screen):
             self["info"].setText("Copying configuration files... (attempt %d/%d)" % (self._copy_attempt, self._max_copy_attempts))
             self["status"].setText("Copying files...")
 
+            # Provera slobodnog prostora pre kopiranja
+            free_kb = self._get_free_kb("/")
+            if free_kb is not None and free_kb < MIN_FREE_KB:
+                raise Exception("Not enough free space on / (%d KB free, need at least %d KB)" % (free_kb, MIN_FREE_KB))
+
             # Create necessary directories
             for d in ["/etc/astra", "/etc/astra/scripts", "/etc/tuxbox/config", "/etc/tuxbox/config/oscam-emu", "/usr/bin", "/etc/init.d"]:
                 os.makedirs(d, exist_ok=True)
@@ -396,10 +472,8 @@ class CiefpSettingsT2miAbertis(Screen):
                 self._write_log("Installing for ARM64 architecture (bundled files)")
                 arm64_dir = os.path.join(data_dir, "arm64")
 
-                # abertis script
                 self.safe_copy_executable(os.path.join(arm64_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
 
-                # astra-sm init script -> /etc/init.d/
                 astra_sm_src = os.path.join(arm64_dir, "astra-sm")
                 if os.path.exists(astra_sm_src):
                     self.safe_copy_executable(astra_sm_src, "/etc/init.d/astra-sm", mode=0o755)
@@ -407,7 +481,6 @@ class CiefpSettingsT2miAbertis(Screen):
                 else:
                     self._write_log("Warning: astra-sm not found in arm64 folder")
 
-                # main binary + decap (required)
                 for binary in ["astra", "t2mi_decap"]:
                     src = os.path.join(arm64_dir, binary)
                     if os.path.exists(src):
@@ -416,7 +489,6 @@ class CiefpSettingsT2miAbertis(Screen):
                     else:
                         self._write_log("Warning: %s not found in arm64 folder" % binary)
 
-                # spammer (optional)
                 sp = os.path.join(arm64_dir, "spammer")
                 if os.path.exists(sp):
                     self.safe_copy_executable(sp, "/usr/bin/spammer", mode=0o755)
@@ -425,24 +497,17 @@ class CiefpSettingsT2miAbertis(Screen):
                     self._write_log("spammer not present in arm64 folder (optional)")
 
             elif arch == "arm":
-                # ARM (32-bit) specific
                 arm_dir = os.path.join(data_dir, "arm")
                 self.safe_copy_executable(os.path.join(arm_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
-                
-                # Copy astra-sm init script if exists in arm folder
                 if os.path.exists(os.path.join(arm_dir, "astra-sm")):
                     self.safe_copy_executable(os.path.join(arm_dir, "astra-sm"), "/etc/init.d/astra-sm", mode=0o755)
-                    
+
             elif arch == "mips":
-                # MIPS specific
                 mips_dir = os.path.join(data_dir, "mips")
                 self.safe_copy_executable(os.path.join(mips_dir, "abertis"), "/etc/astra/scripts/abertis", mode=0o755)
-                
-                # Copy astra-sm init script if exists in mips folder
                 if os.path.exists(os.path.join(mips_dir, "astra-sm")):
                     self.safe_copy_executable(os.path.join(mips_dir, "astra-sm"), "/etc/init.d/astra-sm", mode=0o755)
 
-            # Copy SoftCam.Key (common for all architectures)
             src_softcam = os.path.join(data_dir, "SoftCam.Key")
             shutil.copy2(src_softcam, "/etc/tuxbox/config/softcam.key")
             shutil.copy2(src_softcam, "/etc/tuxbox/config/oscam-emu/softcam.key")
@@ -464,12 +529,21 @@ class CiefpSettingsT2miAbertis(Screen):
             return
 
         self["info"].setText("Starting Astra-SM...")
-        self.runCommandAsync(self._start_astra_cmd(), done_cb=self._installFinish, status_text="Starting Astra-SM...")
+        self.runCommandAsync(self._start_astra_cmd(), done_cb=self._afterStartVerify, status_text="Starting Astra-SM...")
 
     def _retryCopyNow(self):
         self["status"].setText("Retrying copy...")
         self.runCommandAsync(self._stop_astra_cmd(), done_cb=self._copyPluginFiles, status_text="Stopping Astra-SM (retry)...")
-        
+
+    def _afterStartVerify(self, retval):
+        self["info"].setText("Verifying Astra-SM runtime (pgrep + port 9999)...")
+        self["status"].setText("Verifying Astra-SM...")
+        self.runCommandAsync(
+            self._verify_astra_cmd(),
+            done_cb=self._installFinish,
+            status_text="Verifying Astra-SM..."
+        )
+
     def _installFinish(self, retval):
         time_string = self._format_elapsed(self._install_start_time)
 
@@ -477,33 +551,64 @@ class CiefpSettingsT2miAbertis(Screen):
         image_ver = self._get_image_version()
         arch = self._get_architecture()
 
-        # Precizna poruka zavisno od arhitekture i načina instalacije
         if arch == "arm64":
-            astra_info = "bundled AArch64 Astra-SM files copied (libaio1 verified)"
+            libaio_txt = self._libaio_version or "verified"
+            astra_info = "bundled AArch64 Astra-SM files copied (libaio1 %s)" % libaio_txt
         elif self._astra_preinstalled:
             astra_info = "astra-sm preinstalled (opkg check)"
         else:
             astra_info = "astra-sm installed via opkg"
 
-        self._write_log("%s | Time: %s | %s | Architecture: %s | Image: %s" % (attempt_info, time_string, astra_info, arch, image_ver))
+        runtime_ok = (retval == 0)
+        if runtime_ok:
+            runtime_txt = "Astra-SM running (PID active, port 9999 listening)"
+        else:
+            runtime_txt = "WARNING: Astra-SM not detected on port 9999"
 
-        self["status"].setText("Install done in %s. Press BLUE for Motor Settings." % time_string)
-        self["info"].setText(
-            "Installation successful!\n\n"
-            "%s\n"
-            "Time: %s\n"
-            "%s\n"
-            "Architecture: %s\n\n"
-            "Next step:\n"
-            "- Press BLUE (Motor Settings)\n\n"
-            "Image: %s" % (attempt_info, time_string, astra_info, arch, image_ver)
-        )
+        self._write_log("%s | Time: %s | %s | Architecture: %s | Image: %s | Runtime: %s"
+                        % (attempt_info, time_string, astra_info, arch, image_ver, runtime_txt))
 
-        self.session.open(
-            MessageBox,
-            "Files copied and Astra-SM restarted.\n\n%s\nTime: %s\nArchitecture: %s\n\nPress BLUE for Motor Settings." % (attempt_info, time_string, arch),
-            MessageBox.TYPE_INFO
-        )
+        if runtime_ok:
+            self["status"].setText("Install done in %s. Press BLUE for Motor Settings." % time_string)
+            self["info"].setText(
+                "Installation successful!\n\n"
+                "%s\n"
+                "Time: %s\n"
+                "%s\n"
+                "Architecture: %s\n"
+                "%s\n\n"
+                "Next step:\n"
+                "- Press BLUE (Motor Settings)\n\n"
+                "Image: %s" % (attempt_info, time_string, astra_info, arch, runtime_txt, image_ver)
+            )
+            self.session.open(
+                MessageBox,
+                "Files copied and Astra-SM running.\n\n%s\nTime: %s\nArchitecture: %s\n\nPress BLUE for Motor Settings." % (attempt_info, time_string, arch),
+                MessageBox.TYPE_INFO
+            )
+        else:
+            self["status"].setText("Install finished, but Astra-SM not running!")
+            self["info"].setText(
+                "Installation finished, but Astra-SM is NOT running!\n\n"
+                "%s\n"
+                "Time: %s\n"
+                "%s\n"
+                "Architecture: %s\n\n"
+                "Check manually:\n"
+                "  systemctl status astra-sm\n"
+                "  netstat -ltnp | grep 9999\n"
+                "  cat %s\n\n"
+                "Image: %s" % (attempt_info, time_string, astra_info, arch, LOG_FILE, image_ver)
+            )
+            self.session.open(
+                MessageBox,
+                "Installation finished, but Astra-SM did not start properly.\n\n"
+                "Files were copied, but port 9999 is not listening.\n\n"
+                "Check in telnet/SSH:\n"
+                "  systemctl status astra-sm\n"
+                "  cat %s" % LOG_FILE,
+                MessageBox.TYPE_WARNING
+            )
 
     # -------------------------
     # MOTOR SETTINGS (blue)
@@ -594,6 +699,27 @@ class CiefpSettingsT2miAbertis(Screen):
         except Exception as e:
             self["status"].setText("Installed, but reload failed: %s" % str(e))
             self._write_log("Motor Settings reload failed: %s" % str(e))
+
+        # Ponudi restart GUI (opciono)
+        self.session.openWithCallback(
+            self._motorRestartCallback,
+            MessageBox,
+            "Motor Settings installed (version %s).\n\n"
+            "Do you want to restart the GUI now?\n\n"
+            "Recommended if bouquets are not visible immediately." % (self._last_motor_version or "unknown"),
+            MessageBox.TYPE_YESNO
+        )
+
+    def _motorRestartCallback(self, result):
+        if not result:
+            return
+        self._write_log("User requested GUI restart after Motor Settings")
+        try:
+            from Screens.Standby import TryQuitMainloop
+            self.session.open(TryQuitMainloop, 3)
+        except Exception as e:
+            self._write_log("Restart GUI failed: %s" % str(e))
+            self["status"].setText("Restart failed: %s" % str(e))
 
     def exitPlugin(self):
         self.close()
