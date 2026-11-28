@@ -4,6 +4,7 @@ import shutil
 import json
 import re
 import time
+import subprocess
 from datetime import datetime
 from urllib.request import urlopen
 
@@ -18,7 +19,7 @@ from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 from Plugins.Plugin import PluginDescriptor
 
 
-PLUGIN_VERSION = "3.3"
+PLUGIN_VERSION = "3.4"
 PLUGIN_NAME = "CiefpSettingsT2miAbertis"
 ICON_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/CiefpSettingsT2miAbertis/icon.png"
 
@@ -27,6 +28,7 @@ GITHUB_ZIPPED_ROOT_API = "https://api.github.com/repos/ciefp/ciefpsettings-enigm
 MOTOR_ZIP_PATTERN = re.compile(r"^ciefp-E2-75E-34W-(\d{2}\.\d{2}\.\d{4})\.zip$", re.IGNORECASE)
 
 LOG_FILE = "/var/log/ciefp_installer.log"
+BOOT_LOG_FILE = "/var/log/astra-sm-boot.log"
 MIN_FREE_KB = 10 * 1024  # 10 MB minimum free space before copy
 CMD_TIMEOUT_MS = 120000  # default 120s timeout for async commands
 
@@ -90,6 +92,7 @@ class CiefpSettingsT2miAbertis(Screen):
         self._max_copy_attempts = 2
         self._last_motor_version = None
         self._libaio_version = None
+        self._runtime_ok = None
 
         # Retry timer for copy step
         self._retry_timer = eTimer()
@@ -134,6 +137,8 @@ class CiefpSettingsT2miAbertis(Screen):
             "- ARM/MIPS: checks/installs astra-sm via opkg\n"
             "- Stops Astra-SM, copies config/scripts, starts it\n"
             "- Post-start verification (pgrep + port 9999)\n"
+            "- Registers Astra-SM for automatic boot\n"
+            "  (systemctl enable / rc.local / rcN.d)\n"
             "- Auto retry on clean install (30s)\n\n"
             "BLUE (Motor Settings):\n"
             "- Download latest 'ciefp-E2-75E-34W' ZIP from GitHub\n"
@@ -141,9 +146,11 @@ class CiefpSettingsT2miAbertis(Screen):
             "- Reload servicelist & bouquets (+ optional GUI restart)\n\n"
             "YELLOW (Update):\n"
             "- Update installer script\n\n"
-            "Log file: %s\n\n"
+            "Log files:\n"
+            "  %s\n"
+            "  %s\n\n"
             "ARM64 tested by @dniestre (Dreambox Two / OpenATV 8.1)"
-            % LOG_FILE
+            % (LOG_FILE, BOOT_LOG_FILE)
         )
         self["status"].setText("Awaiting your choice.")
 
@@ -297,6 +304,63 @@ class CiefpSettingsT2miAbertis(Screen):
         # Pokušava da izvuče verziju libaio1 iz opkg; ako ne uspe, prazan string
         return "opkg list-installed 2>/dev/null | grep '^libaio1 ' | awk '{print $3}'"
 
+    # -------------------------
+    # Boot registration (systemctl enable / rc.local / rcN.d)
+    # -------------------------
+    def _enable_astra_boot_cmd(self):
+        # Trostruka zaštita:
+        # 1) systemctl enable (ako init skripta ima LSB header)
+        # 2) update-rc.d defaults + ručni rcN.d symlinkovi
+        # 3) rc.local fallback
+        return (
+            "LOG=%s; "
+            "echo \"[$(date)] boot registration start\" >> $LOG; "
+            # --- Pokušaj systemctl enable ---
+            "if command -v systemctl >/dev/null 2>&1 && systemctl enable astra-sm >/dev/null 2>&1; then "
+            "  echo \"[$(date)] systemctl enable astra-sm: OK\" >> $LOG; "
+            "  ENABLED=1; "
+            "else "
+            "  echo \"[$(date)] systemctl enable astra-sm: FAILED\" >> $LOG; "
+            "  ENABLED=0; "
+            "fi; "
+            # --- update-rc.d defaults (SysV) ---
+            "if [ -x /usr/sbin/update-rc.d ]; then "
+            "  if update-rc.d astra-sm defaults >/dev/null 2>&1; then "
+            "    echo \"[$(date)] update-rc.d astra-sm defaults: OK\" >> $LOG; "
+            "    ENABLED=1; "
+            "  else "
+            "    echo \"[$(date)] update-rc.d astra-sm defaults: FAILED\" >> $LOG; "
+            "  fi; "
+            "fi; "
+            # --- Ručni rcN.d symlinkovi (S99) ---
+            "for rl in 2 3 4 5; do "
+            "  if [ -d /etc/rc${rl}.d ] && [ -x /etc/init.d/astra-sm ]; then "
+            "    [ -e /etc/rc${rl}.d/S99astra-sm ] || "
+            "    ln -sf ../init.d/astra-sm /etc/rc${rl}.d/S99astra-sm 2>/dev/null; "
+            "  fi; "
+            "done; "
+            "if [ -e /etc/rc3.d/S99astra-sm ] || [ -e /etc/rc2.d/S99astra-sm ]; then "
+            "  echo \"[$(date)] rcN.d S99astra-sm: OK\" >> $LOG; "
+            "  ENABLED=1; "
+            "fi; "
+            # --- rc.local fallback (ako ništa od gore nije uspelo) ---
+            "if [ \"$ENABLED\" = \"0\" ]; then "
+            "  RC=/etc/rc.local; "
+            "  [ -f $RC ] || { echo '#!/bin/sh' > $RC; chmod 755 $RC; }; "
+            "  if ! grep -q 'astra-sm-boot' $RC 2>/dev/null; then "
+            "    sed -i '/^exit 0/d' $RC 2>/dev/null; "
+            "    echo '# astra-sm-boot (added by CiefpSettingsT2miAbertis)' >> $RC; "
+            "    echo '( sleep 5; /etc/init.d/astra-sm start ) &' >> $RC; "
+            "    echo 'exit 0' >> $RC; "
+            "    echo \"[$(date)] rc.local fallback: written\" >> $LOG; "
+            "  else "
+            "    echo \"[$(date)] rc.local fallback: already present\" >> $LOG; "
+            "  fi; "
+            "fi; "
+            "echo \"[$(date)] boot registration done\" >> $LOG; "
+            "exit 0; "
+        ) % BOOT_LOG_FILE
+
     # -----------------
     # UPDATE (yellow)
     # -----------------
@@ -319,6 +383,7 @@ class CiefpSettingsT2miAbertis(Screen):
         self._install_start_time = time.time()
         self._copy_attempt = 0
         self._libaio_version = None
+        self._runtime_ok = None
 
         # ARM64: bundled files + runtime dependency (libaio.so.1) check
         if arch == "arm64":
@@ -395,7 +460,6 @@ class CiefpSettingsT2miAbertis(Screen):
         if retval == 0:
             self._write_log("ARM64: libaio.so.1 present -> using bundled files")
             self["info"].setText("libaio.so.1 present. Using bundled AArch64 files...")
-            # zabeleži verziju paketa (opciono)
             self.runCommandAsync(
                 self._libaio_version_cmd(),
                 done_cb=self._arm64LibaioVersionDone,
@@ -412,7 +476,6 @@ class CiefpSettingsT2miAbertis(Screen):
         )
 
     def _arm64LibaioVersionDone(self, retval):
-        # Ne menjamo tok čak i ako ne uspemo da pročitamo verziju
         self._libaio_version = "present" if retval == 0 else "present (version unknown)"
         self._astraInstalledStopForCopy(0)
 
@@ -540,8 +603,19 @@ class CiefpSettingsT2miAbertis(Screen):
         self["status"].setText("Verifying Astra-SM...")
         self.runCommandAsync(
             self._verify_astra_cmd(),
-            done_cb=self._installFinish,
+            done_cb=self._registerBootStart,
             status_text="Verifying Astra-SM..."
+        )
+
+    def _registerBootStart(self, verify_retval):
+        self._runtime_ok = (verify_retval == 0)
+        self["info"].setText("Registering Astra-SM for automatic startup on boot...")
+        self["status"].setText("Registering boot startup...")
+        self._write_log("Registering Astra-SM for boot startup (runtime_ok=%s)" % self._runtime_ok)
+        self.runCommandAsync(
+            self._enable_astra_boot_cmd(),
+            done_cb=self._installFinish,
+            status_text="Registering boot startup..."
         )
 
     def _installFinish(self, retval):
@@ -559,13 +633,15 @@ class CiefpSettingsT2miAbertis(Screen):
         else:
             astra_info = "astra-sm installed via opkg"
 
-        runtime_ok = (retval == 0)
+        runtime_ok = getattr(self, "_runtime_ok", (retval == 0))
         if runtime_ok:
             runtime_txt = "Astra-SM running (PID active, port 9999 listening)"
         else:
             runtime_txt = "WARNING: Astra-SM not detected on port 9999"
 
-        self._write_log("%s | Time: %s | %s | Architecture: %s | Image: %s | Runtime: %s"
+        boot_txt = "Boot startup registered (systemctl/rc.local/rcN.d)"
+
+        self._write_log("%s | Time: %s | %s | Architecture: %s | Image: %s | Runtime: %s | Boot: registered"
                         % (attempt_info, time_string, astra_info, arch, image_ver, runtime_txt))
 
         if runtime_ok:
@@ -576,14 +652,19 @@ class CiefpSettingsT2miAbertis(Screen):
                 "Time: %s\n"
                 "%s\n"
                 "Architecture: %s\n"
+                "%s\n"
                 "%s\n\n"
+                "Astra-SM will auto-start on next reboot.\n\n"
                 "Next step:\n"
                 "- Press BLUE (Motor Settings)\n\n"
-                "Image: %s" % (attempt_info, time_string, astra_info, arch, runtime_txt, image_ver)
+                "Image: %s" % (attempt_info, time_string, astra_info, arch, runtime_txt, boot_txt, image_ver)
             )
             self.session.open(
                 MessageBox,
-                "Files copied and Astra-SM running.\n\n%s\nTime: %s\nArchitecture: %s\n\nPress BLUE for Motor Settings." % (attempt_info, time_string, arch),
+                "Files copied, Astra-SM running, boot startup registered.\n\n"
+                "%s\nTime: %s\nArchitecture: %s\n\n"
+                "Astra-SM will auto-start after reboot.\n\n"
+                "Press BLUE for Motor Settings." % (attempt_info, time_string, arch),
                 MessageBox.TYPE_INFO
             )
         else:
@@ -597,8 +678,9 @@ class CiefpSettingsT2miAbertis(Screen):
                 "Check manually:\n"
                 "  systemctl status astra-sm\n"
                 "  netstat -ltnp | grep 9999\n"
+                "  cat %s\n"
                 "  cat %s\n\n"
-                "Image: %s" % (attempt_info, time_string, astra_info, arch, LOG_FILE, image_ver)
+                "Image: %s" % (attempt_info, time_string, astra_info, arch, LOG_FILE, BOOT_LOG_FILE, image_ver)
             )
             self.session.open(
                 MessageBox,
@@ -606,7 +688,8 @@ class CiefpSettingsT2miAbertis(Screen):
                 "Files were copied, but port 9999 is not listening.\n\n"
                 "Check in telnet/SSH:\n"
                 "  systemctl status astra-sm\n"
-                "  cat %s" % LOG_FILE,
+                "  cat %s\n"
+                "  cat %s" % (LOG_FILE, BOOT_LOG_FILE),
                 MessageBox.TYPE_WARNING
             )
 
@@ -700,7 +783,6 @@ class CiefpSettingsT2miAbertis(Screen):
             self["status"].setText("Installed, but reload failed: %s" % str(e))
             self._write_log("Motor Settings reload failed: %s" % str(e))
 
-        # Ponudi restart GUI (opciono)
         self.session.openWithCallback(
             self._motorRestartCallback,
             MessageBox,
@@ -725,6 +807,23 @@ class CiefpSettingsT2miAbertis(Screen):
         self.close()
 
 
+def _sessionStart(session, **kwargs):
+    """Safety net: start Astra-SM on E2 startup if not already running."""
+    try:
+        # Ako astra već radi, ništa ne diramo
+        r = subprocess.call("pgrep -x astra >/dev/null 2>&1", shell=True)
+        if r == 0:
+            return
+        # Ako init skripta postoji, pokreni je
+        if os.path.exists("/etc/init.d/astra-sm"):
+            subprocess.call(
+                "sleep 5; /etc/init.d/astra-sm start >>%s 2>&1 &" % BOOT_LOG_FILE,
+                shell=True
+            )
+    except Exception:
+        pass
+
+
 def Plugins(**kwargs):
     return [
         PluginDescriptor(
@@ -733,5 +832,11 @@ def Plugins(**kwargs):
             where=[PluginDescriptor.WHERE_PLUGINMENU, PluginDescriptor.WHERE_EXTENSIONSMENU],
             icon=ICON_PATH,
             fnc=lambda session, **kwargs: session.open(CiefpSettingsT2miAbertis)
+        ),
+        PluginDescriptor(
+            name="Astra-SM autostart",
+            description="Start Astra-SM on E2 boot if not already running",
+            where=PluginDescriptor.WHERE_SESSIONSTART,
+            fnc=_sessionStart
         )
     ]
